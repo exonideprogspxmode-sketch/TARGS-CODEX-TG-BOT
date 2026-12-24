@@ -1,74 +1,272 @@
-
-import random,html
-from telegram import InlineKeyboardButton,InlineKeyboardMarkup,KeyboardButton,ReplyKeyboardMarkup
+"""TARGS CODE v10 - emoji engine + menus + message helpers (merged premium_emoji.py + menus.py + ui.py)."""
+import os, re, json, asyncio, logging
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.constants import ParseMode
-from telegram.error import TimedOut,NetworkError,RetryAfter
-import asyncio
-from config import BRAND,DEVELOPER,PE_POOL,USE_PREMIUM_EMOJI
-def pe():
-    # v9.1: USE_PREMIUM_EMOJI=0 turns this off bot-wide from one place. Note
-    # the "•" inner text is Telegram's own fallback glyph shown to viewers
-    # without Telegram Premium - that's expected behaviour, not a bug.
-    return f'<tg-emoji emoji-id="{random.choice(PE_POOL)}">•</tg-emoji>' if USE_PREMIUM_EMOJI else "•"
-FANCY=str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789","𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵")
-def ff(s): return s.translate(FANCY)
-def bq(t): return f"<blockquote>{t.strip()}</blockquote>"
-def footer(): return f"\n\n{pe()} <b>{ff(BRAND)}</b> | {pe()} Developer: <b>{ff(DEVELOPER)}</b>"
-async def reply_bq(message,text,**kw):
-    for a in range(3):
-        try: return await message.reply_text(bq(text+footer()),parse_mode=ParseMode.HTML,**kw)
-        except RetryAfter as e: await asyncio.sleep(e.retry_after+1)
-        except (TimedOut,NetworkError):
-            if a==2: raise
-            await asyncio.sleep(2*(a+1))
-def btn(text,data,style=None,url=None):
-    kw={"icon_custom_emoji_id":random.choice(PE_POOL)} if USE_PREMIUM_EMOJI else {}
-    if style: kw["style"]=style
-    return InlineKeyboardButton(text,url=url,api_kwargs=kw) if url else InlineKeyboardButton(text,callback_data=data,api_kwargs=kw)
-def confirm_kb(yes_data,no_data="menu_main"):
-    # SECURITY FEATURE: used before destructive admin actions (ban, restore db, broadcast)
-    return InlineKeyboardMarkup([[btn("Yes, Confirm",yes_data,"danger"),btn("Cancel",no_data,"primary")]])
-def rating_row(code,up,down):
-    return [btn(f"👍 {up}",f"rate_up_{code}"),btn(f"👎 {down}",f"rate_down_{code}")]
-def main_inline(admin=False,vip=False):
-    rows=[[btn("Generate","gen_1","success"),btn("Bulk Generate","bulk_menu","primary")],
-    [btn("Buy Paid File","shop_paid","danger"),btn("Free Files","shop_free","primary")],
-    [btn("My Coins","my_coins","success"),btn("Refer and Earn","refer","primary")],
-    [btn("Daily Bonus","daily"),btn("My Purchases","purchases")],
-    [btn("VIP Membership" + (" (Active)" if vip else ""),"vip_info","success" if vip else "primary")],
-    [btn("Export","export"),btn("My ID","my_id")],
-    [btn("Search Files","search_files","primary"),btn("Categories","categories","primary")],
-    [btn("Coupon Code","coupon","success"),btn("Support","support")],
-    [btn("My Tickets","my_tickets"),btn("Leaderboard","leaderboard")],
-    [btn("Help","help"),btn("About TARGS CODE","about")]]
-    if admin: rows.append([btn("TARGS CODE Admin Panel","admin_panel","danger")])
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
+from core import BASE_DIR, BRAND, DEVELOPER, USE_PREMIUM_EMOJI
+
+log = logging.getLogger("targs_code_bot")
+
+# ------------------------------ premium emoji ------------------------------
+# Telegram rule: a custom emoji must wrap a real emoji. Each id is therefore
+# used only together with the emoji it was made for (from emoji.json).
+_EMOJI = {}
+_custom_on = USE_PREMIUM_EMOJI
+
+
+def load_emoji_map():
+    _EMOJI.clear()
+    try:
+        with open(os.path.join(BASE_DIR, "emoji.json"), encoding="utf-8") as fh:
+            for pack in json.load(fh).get("combined_packs", []):
+                for item in pack.get("emojis", []):
+                    char, eid = item.get("emoji"), str(item.get("id", ""))
+                    if char and eid.isdigit():
+                        _EMOJI.setdefault(char.rstrip("\ufe0f"), (char, eid))
+    except Exception as e:
+        log.warning("emoji.json not loaded: %s", e)
+    return len(_EMOJI)
+
+
+load_emoji_map()
+
+
+def pe(char="🔹"):
+    """A real emoji, upgraded to its premium version when one is known."""
+    hit = _EMOJI.get(char.rstrip("\ufe0f"))
+    if _custom_on and hit:
+        return f'<tg-emoji emoji-id="{hit[1]}">{hit[0]}</tg-emoji>'
+    return char
+
+
+FANCY = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    "𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵",
+)
+
+
+def ff(s):
+    return s.translate(FANCY)
+
+
+def bq(t):
+    return f"<blockquote>{t.strip()}</blockquote>"
+
+
+def footer():
+    return f"\n\n{pe('👑')} <b>{ff(BRAND)}</b> | Developer: <b>{ff(DEVELOPER)}</b>"
+
+
+def _strip_emoji(text):
+    return re.sub(r"</?tg-emoji[^>]*>", "", text)
+
+
+def _strip_icons(markup):
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return markup
+    rows = []
+    for row in markup.inline_keyboard:
+        new = []
+        for b in row:
+            extra = {k: v for k, v in (b.api_kwargs or {}).items() if k != "icon_custom_emoji_id"}
+            new.append(InlineKeyboardButton(b.text, url=b.url, callback_data=b.callback_data, api_kwargs=extra))
+        rows.append(new)
     return InlineKeyboardMarkup(rows)
-def admin_reply_kb():
-    def rb(t,style=None):
-        kw={"icon_custom_emoji_id":random.choice(PE_POOL)} if USE_PREMIUM_EMOJI else {}
-        if style: kw["style"]=style
-        return KeyboardButton(t,api_kwargs=kw)
-    return ReplyKeyboardMarkup([[rb("TARGS CODE Admin Panel","danger")],[rb("Add File","success"),rb("Send Post to User","primary")],[rb("Broadcast Post","primary"),rb("Main Menu","success")]],resize_keyboard=True,is_persistent=True,input_field_placeholder="TARGS CODE Admin")
+
+
+async def _deliver(call, text, markup, **kw):
+    """Send with retries. If Telegram rejects the message, retry without premium emoji."""
+    global _custom_on
+    plain = False
+    for attempt in range(4):
+        try:
+            return await call(text, reply_markup=markup, **kw)
+        except RetryAfter as e:
+            wait = e.retry_after
+            await asyncio.sleep(getattr(wait, "total_seconds", lambda: wait)() + 1)
+        except BadRequest as e:
+            if plain:
+                raise
+            plain = True
+            if "emoji" in str(e).lower():
+                _custom_on = False
+                log.warning("premium emoji rejected by Telegram, switched off: %s", e)
+            text, markup = _strip_emoji(text), _strip_icons(markup)
+        except TimedOut:
+            # the message may already be delivered, so do not send it twice
+            log.warning("send timed out")
+            return None
+        except NetworkError:
+            if attempt == 3:
+                raise
+            await asyncio.sleep(1 + attempt)
+    return None
+
+
+def _chunks(text, limit=3500):
+    part, size = [], 0
+    for line in text.split("\n"):
+        visible = len(re.sub(r"<[^>]+>", "", line)) + 1
+        if part and size + visible > limit:
+            yield "\n".join(part)
+            part, size = [], 0
+        part.append(line)
+        size += visible
+    yield "\n".join(part)
+
+
+async def reply_bq(message, text, reply_markup=None, **kw):
+    parts = list(_chunks(text + footer()))
+    sent = None
+    for i, part in enumerate(parts):
+        sent = await _deliver(message.reply_text, bq(part), reply_markup if i == len(parts) - 1 else None,
+                              parse_mode=ParseMode.HTML, **kw)
+    return sent
+
+
+async def push(bot, chat_id, text, reply_markup=None):
+    """Notification to any chat. Never raises; returns the sent message or None."""
+    async def call(body, **kw):
+        return await bot.send_message(chat_id, body, **kw)
+    try:
+        return await _deliver(call, bq(text + footer()), reply_markup, parse_mode=ParseMode.HTML)
+    except TelegramError as e:
+        log.debug("push to %s failed: %s", chat_id, e)
+        return None
+
+
+async def send_doc(bot, chat_id, document, caption, filename=None):
+    async def call(cap, reply_markup=None):
+        if hasattr(document, "seek"):
+            document.seek(0)
+        return await bot.send_document(chat_id, document=document, filename=filename,
+                                       caption=cap, parse_mode=ParseMode.HTML)
+    return await _deliver(call, bq(caption + footer()), None)
+
+
+# ------------------------------ inline buttons ------------------------------
+def btn(text, data, style=None, url=None):
+    kw = {"style": style} if style else {}
+    first, _, rest = text.partition(" ")
+    hit = _EMOJI.get(first.rstrip("\ufe0f"))
+    if _custom_on and hit and rest:
+        kw["icon_custom_emoji_id"] = hit[1]
+        text = rest
+    if url:
+        return InlineKeyboardButton(text, url=url, api_kwargs=kw)
+    return InlineKeyboardButton(text, callback_data=data, api_kwargs=kw)
+
+
+def confirm_kb(yes_data, no_data="menu_main"):
+    return InlineKeyboardMarkup([[btn("✅ Yes, Confirm", yes_data, "danger"), btn("❌ Cancel", no_data, "primary")]])
+
+
+def rating_row(code, up, down):
+    return [btn(f"👍 {up}", f"rate_up_{code}"), btn(f"👎 {down}", f"rate_down_{code}")]
+
+
+def main_inline(admin=False, vip=False):
+    rows = [
+        [btn("🎲 Generate", "gen_1", "success"), btn("📦 Bulk Generate", "bulk_menu", "primary")],
+        [btn("💎 Paid Files", "shop_paid", "danger"), btn("🎁 Free Files", "shop_free", "primary")],
+        [btn("💰 My Coins", "my_coins", "success"), btn("🤝 Refer and Earn", "refer", "primary")],
+        [btn("🎯 Daily Bonus", "daily"), btn("🛍 My Purchases", "purchases")],
+        [btn("👑 VIP" + (" (Active)" if vip else ""), "vip_info", "success" if vip else "primary")],
+        [btn("🖥 Hosting", "hosting_menu", "primary"), btn("🛡 Add to Group", "group_add", "success")],
+        [btn("💎 Premium Hosting", "pm_home_0", "success")],
+        [btn("🎫 Support", "support", "primary"), btn("📨 My Tickets", "my_tickets")],
+        [btn("🏆 Leaderboard", "leaderboard"), btn("🏷 Coupon", "coupon")],
+        [btn("❓ Help", "help"), btn("ℹ About", "about")],
+    ]
+    if admin:
+        rows.append([btn("👑 Admin Panel", "admin_panel", "danger")])
+    return InlineKeyboardMarkup(rows)
+
+
 def admin_inline():
-    # v9.1: emoji on every row for a consistent "premium" look with the
-    # reply-keyboard menus. Safe to relabel freely here - callback_data (the
-    # 2nd argument) drives the logic, never the button text.
-    return InlineKeyboardMarkup([
-    [btn("📥 Add File","admin_add_file","success"),btn("📋 File List","admin_file_list","primary")],
-    [btn("🗑 Delete File","admin_delete_file","danger"),btn("➕ Add Channel","admin_add_channel","success")],
-    [btn("📃 Channel List","admin_list_channel","primary"),btn("➖ Remove Channel","admin_remove_channel","danger")],
-    [btn("✉ Send Post to User","admin_send_user","primary"),btn("📤 Send File to User","admin_send_user","primary")],
-    [btn("📢 Broadcast Post","admin_broadcast","success"),btn("📤 Post to Channels","admin_post_channels","primary")],
-    [btn("➕ Add Coins","admin_add_coins","success"),btn("➖ Remove Coins","admin_remove_coins","danger")],
-    [btn("✏ Set Coins","admin_set_coins"),btn("🔍 User Control","admin_user_control","primary")],
-    [btn("🚫 Ban User","admin_ban","danger"),btn("✅ Unban User","admin_unban","success")],
-    [btn("👑 Grant VIP","admin_grant_vip","success"),btn("🖥 Grant Hosting","admin_grant_hosting","success")],
-    [btn("📈 Statistics","admin_stats","primary"),btn("📤 Export Users","admin_export_users")],
-    [btn("🧾 Export Report (CSV)","admin_export_report","primary")],
-    [btn("🛠 Maintenance ON/OFF","admin_maintenance"),btn("🔐 Force Join ON/OFF","admin_forcejoin")],
-    [btn("📝 Set Welcome","admin_welcome"),btn("🎁 Set Refer Bonus","admin_refer_bonus")],
-    [btn("🎯 Set Daily Bonus","admin_daily_bonus"),btn("🧹 Clear Join Requests","admin_clear_req","danger")],
-    [btn("💾 Backup Database","admin_backup","success"),btn("♻ Restore Database","admin_restore","danger")],
-    [btn("🏷 Create Coupon","admin_create_coupon","success"),btn("🎫 Support Tickets","admin_tickets","primary")],
-    [btn("📜 Admin Logs","admin_logs"),btn("❤ Health Check","admin_health","primary")],
-    [btn("⬅ Back to Main Menu","menu_main","danger")]])
+    items = [
+        [("📥 Add File", "add_file"), ("📋 File List", "file_list")],
+        [("🗑 Delete File", "delete_file"), ("➕ Add Channel", "add_channel")],
+        [("📃 Channel List", "list_channel"), ("➖ Remove Channel", "remove_channel")],
+        [("✉ Send to User", "send_user"), ("📢 Broadcast", "broadcast")],
+        [("📤 Post to Channels", "post_channels"), ("🔍 User Control", "user_control")],
+        [("➕ Add Coins", "add_coins"), ("➖ Remove Coins", "remove_coins"), ("✏ Set Coins", "set_coins")],
+        [("🚫 Ban", "ban"), ("✅ Unban", "unban")],
+        [("👑 Grant VIP", "grant_vip"), ("🖥 Grant Hosting", "grant_hosting")],
+        [("📈 Statistics", "stats"), ("📤 Export Users", "export_users")],
+        [("🧾 Report CSV", "export_report"), ("❤ Health Check", "health")],
+        [("🛠 Maintenance", "maintenance"), ("🔐 Force Join", "forcejoin")],
+        [("📝 Set Welcome", "welcome"), ("🎁 Refer Bonus", "refer_bonus")],
+        [("🎯 Daily Bonus", "daily_bonus"), ("🧹 Clear Requests", "clear_req")],
+        [("💾 Backup", "backup"), ("♻ Restore", "restore")],
+        [("🏷 Create Coupon", "create_coupon"), ("🎫 Tickets", "tickets")],
+        [("📜 Admin Logs", "logs"), ("🚨 Abuse Reports", "abuse_reports")],
+        [("🛡 Group Stats", "group_stats")],
+    ]
+    rows = [[btn(label, "admin_" + key, "primary") for label, key in row] for row in items]
+    rows.append([btn("⬅ Main Menu", "menu_main", "danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+# ------------------------------ reply keyboards ------------------------------
+BACK = "⬅ Back"
+CANCEL = "❌ Cancel"
+MAIN_USER = [
+    ["🎲 Generate", "📦 Bulk Generate"], ["🛒 Shop", "💰 My Coins"], ["🖥 Hosting Server", "🎁 Refer & Earn"],
+    ["🛡 Group Guard", "🎫 Support"], ["💎 Premium Hosting"], ["ℹ Help"],
+]
+HOSTING_MENU = [["➕ Add Bot (Upload Zip)"], ["📂 My Hosted Bots", "💳 Buy Hosting Plan"], [BACK]]
+ADMIN_CATEGORIES = [
+    ["📁 File Menu", "👥 User Menu"], ["📢 Broadcast Menu", "🖥 Hosting Menu (Admin)"],
+    ["⚙ Settings Menu", "📊 Stats & Logs"], [BACK + " to Main Menu"],
+]
+FILE_MENU = [["📥 Add File", "📋 File List"], ["🗑 Delete File"], [BACK]]
+USER_MENU = [["➕ Add Coins", "➖ Remove Coins", "✏ Set Coins"], ["🚫 Ban User", "✅ Unban User"],
+             ["🔍 User Control", "👑 Grant VIP", "🖥 Grant Hosting"], [BACK]]
+BROADCAST_MENU = [["✉ Send Post to User"], ["📢 Broadcast Post", "📤 Post to Channels"],
+                  ["➕ Add Channel", "📃 Channel List", "➖ Remove Channel"], [BACK]]
+HOSTING_ADMIN_MENU = [["⏳ Pending Bot Approvals", "🤖 All Hosted Bots"], ["📶 Hosting Stats"], [BACK]]
+SETTINGS_MENU = [["📝 Set Welcome", "🎁 Set Refer Bonus", "🎯 Set Daily Bonus"],
+                 ["🛠 Maintenance ON/OFF", "🔐 Force Join ON/OFF"], ["💾 Backup Database", "♻ Restore Database"],
+                 ["🏷 Create Coupon"], [BACK]]
+STATS_MENU = [["📈 Statistics", "📜 Admin Logs"], ["📤 Export Users", "🧾 Export Report (CSV)"],
+              ["🎫 Support Tickets", "❤ Health Check"], ["🛡 Group Guard Stats", "🚨 Abuse Reports"], [BACK]]
+GROUP_MENU = [["➕ Add to Group", "📋 My Protected Groups"], [BACK]]
+
+
+def kb(rows):
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+def main_kb(is_admin):
+    rows = [r[:] for r in MAIN_USER]
+    if is_admin:
+        rows.append(["👑 Admin Panel"])
+    return kb(rows)
+
+
+def push_menu(context, name):
+    stack = context.user_data.setdefault("menu_stack", ["main"])
+    if stack[-1] != name:
+        stack.append(name)
+
+
+def pop_menu(context):
+    stack = context.user_data.setdefault("menu_stack", ["main"])
+    if len(stack) > 1:
+        stack.pop()
+    return stack[-1]
+
+
+def reset_menu(context):
+    context.user_data["menu_stack"] = ["main"]
+
+
+MENU_KB = {
+    "main": None, "hosting": kb(HOSTING_MENU), "admin": kb(ADMIN_CATEGORIES), "file": kb(FILE_MENU),
+    "user": kb(USER_MENU), "broadcast": kb(BROADCAST_MENU), "hosting_admin": kb(HOSTING_ADMIN_MENU),
+    "settings": kb(SETTINGS_MENU), "stats": kb(STATS_MENU), "group": kb(GROUP_MENU),
+}
+ALL_LABELS = {label for rows in (MAIN_USER, HOSTING_MENU, ADMIN_CATEGORIES, FILE_MENU, USER_MENU, BROADCAST_MENU,
+              HOSTING_ADMIN_MENU, SETTINGS_MENU, STATS_MENU, GROUP_MENU) for row in rows for label in row}
+ALL_LABELS |= {"👑 Admin Panel", CANCEL}

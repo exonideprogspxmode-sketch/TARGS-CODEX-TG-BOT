@@ -1,0 +1,6 @@
+.env
+*.db*
+hosted_bots/
+db_backups/
+__pycache__/
+premium/
