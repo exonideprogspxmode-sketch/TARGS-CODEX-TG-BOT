@@ -33,8 +33,8 @@ def _flag(name, default="1"):
 
 BRAND = DEVELOPER = "TARGS CODE"
 VERSION = "TARGS CODE v12.0"
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9046386698:AAHo2PvXncJLXVS31Nk9o-_SWte5PLEw478").strip()
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "8324325656").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "targscodex").strip().lstrip("@")
 
 DATA_DIR = os.path.abspath(os.getenv("DATA_DIR", BASE_DIR))
