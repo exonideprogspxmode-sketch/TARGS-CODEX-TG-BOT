@@ -1,5 +1,5 @@
 """TARGS CODE v10 - user services + Group Guard (merged services.py + group_guard.py)."""
-import re, os, html, time, random, string, secrets, asyncio, logging, tempfile
+import re, os, html, time, random, string, secrets, asyncio, logging, tempfile, hashlib
 from collections import defaultdict, deque
 from telegram import Update, ChatMember, InlineKeyboardMarkup, LabeledPrice
 from telegram.ext import ContextTypes
@@ -94,7 +94,7 @@ async def validate_channel(context,chat_id):
 
 async def force_join_screen(update,context,missing):
     rows=[[btn(f"📢 Join Channel {i}",None,"primary",url=ch["link"])] for i,ch in enumerate(missing,1)]
-    rows.append([btn("Verify Join","verify_join","success")])
+    rows.append([btn("✅ Verify Join","verify_join","success")])
     msg=update.message or update.callback_query.message
     await reply_bq(msg,f"{pe('📢')} <b>{ff('TARGS CODE - JOIN REQUIRED')}</b>\n├── Join all channels below\n├── Private channel: send a join request\n└── Then press Verify Join",reply_markup=InlineKeyboardMarkup(rows))
 async def gate(update,context):
@@ -158,23 +158,38 @@ async def deliver_file(update,context,code):
     await reply_bq(msg,f"{pe('⭐')} <b>{ff('RATE THIS FILE')}</b>\n└── Was it useful?",reply_markup=InlineKeyboardMarkup([rating_row(code,up,down)]))
     return True
 
+QUERIES={}  # short key -> search words, so Next/Previous keep the search
+
+def short_key(text):
+    return hashlib.sha1(text.encode()).hexdigest()[:10]
+
+def categories():
+    return sorted({str(f.get("category") or "Others") for f in DB["files"].values()}) or ["Others"]
+
+def category_of(key):
+    return next((c for c in categories() if short_key(c)==key),None)
+
 async def shop_screen(message,paid,page=0,category=None,query=None):
     items=[(c,f) for c,f in DB["files"].items() if (int(f.get("price",0))>0)==paid]
-    if category: items=[x for x in items if x[1].get("category","Others")==category]
+    if category: items=[x for x in items if str(x[1].get("category") or "Others")==category]
     if query: items=[x for x in items if query.lower() in x[1]["name"].lower()]
     items.sort(key=lambda x:-int(x[1].get("downloads",0)))
     title="BUY PAID FILE" if paid else "FREE FILES"
     per=10; total_pages=max(1,(len(items)+per-1)//per); page=max(0,min(page,total_pages-1))
     page_items=items[page*per:(page+1)*per]
     if not page_items:
-        await reply_bq(message,f"{pe()} <b>{ff('TARGS CODE '+title)}</b>\n└── No file found",reply_markup=InlineKeyboardMarkup([[btn("Back","menu_main","danger")]])); return
+        await reply_bq(message,f"{pe()} <b>{ff('TARGS CODE '+title)}</b>\n└── No file found",reply_markup=InlineKeyboardMarkup([[btn("⬅ Back","menu_main","danger")]])); return
     rows=[[btn((f"{f['name'][:26]} - {f['price']} Coins" if paid else f["name"][:33]),f"file_{c}","primary" if paid else "success")] for c,f in page_items]
     nav=[]
-    kind="paid" if paid else "free"
-    if page>0: nav.append(btn("Previous",f"shop_{kind}_{page-1}","primary"))
-    if page<total_pages-1: nav.append(btn("Next",f"shop_{kind}_{page+1}","primary"))
+    kind="paid" if paid else "free"; keep=""
+    if category: keep="_c"+short_key(category)
+    elif query:
+        keep="_q"+short_key(query); QUERIES[keep[2:]]=query
+        while len(QUERIES)>500: QUERIES.pop(next(iter(QUERIES)))
+    if page>0: nav.append(btn("⬅ Previous",f"shop_{kind}_{page-1}{keep}","primary"))
+    if page<total_pages-1: nav.append(btn("➡ Next",f"shop_{kind}_{page+1}{keep}","primary"))
     if nav: rows.append(nav)
-    rows.append([btn("Back","menu_main","danger")])
+    rows.append([btn("⬅ Back","menu_main","danger")])
     await reply_bq(message,f"{pe()} <b>{ff('TARGS CODE '+title)}</b>\n├── Total: {len(items)} | Page {page+1}/{total_pages}\n└── Select a file",reply_markup=InlineKeyboardMarkup(rows))
 
 # ---------------- Telegram Stars (XTR) in-app payments (v9.1, NEW) ----------
@@ -340,11 +355,12 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return False
     if uid in ADMIN_IDS:
         return False
+    flags = DB.get("group_settings", {}).get(str(chat_id), {})
     text = msg.text or msg.caption or ""
     entities = list(msg.entities or []) + list(msg.caption_entities or [])
     link_types = ("url", "text_link") + (("mention",) if GROUP_DELETE_MENTIONS else ())
-    has_link = GROUP_AUTO_DELETE_LINKS and (bool(LINK_RE.search(text)) or any(e.type in link_types for e in entities))
-    has_media = GROUP_AUTO_DELETE_FILES and any([msg.document, msg.photo, msg.video, msg.audio,
+    has_link = flags.get("links", GROUP_AUTO_DELETE_LINKS) and (bool(LINK_RE.search(text)) or any(e.type in link_types for e in entities))
+    has_media = flags.get("files", GROUP_AUTO_DELETE_FILES) and any([msg.document, msg.photo, msg.video, msg.audio,
                                                  msg.voice, msg.video_note, msg.animation, msg.sticker])
     if not has_link and not has_media:
         return False  # normal chat: no API call needed
@@ -401,6 +417,55 @@ async def _delete_later(context):
         await context.bot.delete_message(*context.job.data)
     except Exception:
         pass
+
+
+GROUP_HELP = ("/groupsettings links on|off\n/groupsettings files on|off\n"
+              "/groupsettings welcome Hello {name}, welcome to {group}\n/groupsettings welcome off")
+
+
+async def group_settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Each group chooses what is removed and how new members are greeted. Group admins only."""
+    msg, chat, user = update.message, update.effective_chat, update.effective_user
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await reply_bq(msg, f"{pe('🛡')} <b>{ff('GROUP SETTINGS')}</b>\n└── Send these inside your group:\n{html.escape(GROUP_HELP)}")
+        return
+    anonymous = bool(msg.sender_chat and msg.sender_chat.id == chat.id)
+    if not anonymous and user.id not in ADMIN_IDS:
+        try:  # unlike moderation, "not sure" means no here
+            if not is_group_admin(await context.bot.get_chat_member(chat.id, user.id)):
+                return
+        except TelegramError:
+            return
+    _ensure_group_db()
+    flags = DB["group_settings"].setdefault(str(chat.id), {})
+    parts = msg.text.split(None, 2)
+    key = parts[1].lower() if len(parts) > 1 else ""
+    value = parts[2].strip() if len(parts) > 2 else ""
+    if key in ("links", "files") and value.lower() in ("on", "off"):
+        flags[key] = value.lower() == "on"
+    elif key == "welcome" and value:
+        flags["welcome"] = "" if value.lower() == "off" else value[:700]
+    elif key:
+        await reply_bq(msg, f"{pe('ℹ️')} {html.escape(GROUP_HELP)}")
+        return
+    save()
+    state = lambda name, default: "ON" if flags.get(name, default) else "OFF"
+    await reply_bq(msg, f"{pe('🛡')} <b>{ff('GROUP SETTINGS')}</b>\n├── Remove links: {state('links', GROUP_AUTO_DELETE_LINKS)}\n"
+                   f"├── Remove files: {state('files', GROUP_AUTO_DELETE_FILES)}\n"
+                   f"├── Welcome: {'ON' if flags.get('welcome') else 'OFF'}\n└── Change:\n{html.escape(GROUP_HELP)}")
+
+
+async def welcome_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    text = DB.get("group_settings", {}).get(str(chat.id), {}).get("welcome")
+    people = [u for u in (msg.new_chat_members or []) if not u.is_bot]
+    if not text or not people:
+        return
+    names = ", ".join(html.escape(u.first_name or str(u.id)) for u in people[:10])
+    body = html.escape(text).replace("{name}", names).replace("{group}", html.escape(chat.title or "the group"))
+    sent = await push(context.bot, chat.id, body)
+    if sent and context.job_queue:
+        context.job_queue.run_once(_delete_later, 120, data=(chat.id, sent.message_id))
 
 
 # ---- User-facing: Add bot to my groups ----

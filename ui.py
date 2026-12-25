@@ -103,16 +103,47 @@ async def _deliver(call, text, markup, **kw):
     return None
 
 
+def _width(text):
+    """Length the way Telegram counts it."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _chunks(text, limit=3500):
-    part, size = [], 0
-    for line in text.split("\n"):
-        visible = len(re.sub(r"<[^>]+>", "", line)) + 1
-        if part and size + visible > limit:
-            yield "\n".join(part)
-            part, size = [], 0
-        part.append(line)
-        size += visible
-    yield "\n".join(part)
+    """Split long HTML: open tags are closed at each cut and opened again after it."""
+    parts, stack, part, size = [], [], [], 0
+
+    def cut():
+        nonlocal part, size
+        if size:
+            parts.append("".join(part) + "".join(f"</{name}>" for name, _ in reversed(stack)))
+        part, size = [tag for _, tag in stack], 0
+
+    for number, line in enumerate(text.split("\n")):
+        if size and size + _width(re.sub(r"<[^<>]+>", "", line)) + 1 > limit:
+            cut()
+        elif number:
+            part.append("\n")
+            size += 1 if size else 0
+        for token in re.findall(r"<[^<>]+>|&#?\w+;|[^<&]+|[<&]", line):
+            tag = re.match(r"<(/?)([\w-]+)", token)
+            if tag:
+                if not tag[1]:
+                    stack.append((tag[2], token))
+                elif stack and stack[-1][0] == tag[2]:
+                    stack.pop()
+                part.append(token)
+                continue
+            entity = len(token) > 1 and token.startswith("&") and token.endswith(";")
+            while not entity and size + _width(token) > limit:
+                room = max(1, (limit - size) // 2 if _width(token) > len(token) else limit - size)
+                part.append(token[:room])
+                size += _width(token[:room])
+                token = token[room:]
+                cut()
+            part.append(token)
+            size += 1 if entity else _width(token)
+    cut()
+    return parts or [text]
 
 
 async def reply_bq(message, text, reply_markup=None, **kw):
@@ -217,7 +248,7 @@ MAIN_USER = [
 ]
 HOSTING_MENU = [["➕ Add Bot (Upload Zip)"], ["📂 My Hosted Bots", "💳 Buy Hosting Plan"], [BACK]]
 ADMIN_CATEGORIES = [
-    ["📁 File Menu", "👥 User Menu"], ["📢 Broadcast Menu", "🖥 Hosting Menu (Admin)"],
+    ["📁 File Menu", "👥 User Menu"], ["📢 Broadcast Menu", "🖥 Hosting Menu (Admin)"], ["🤖 Auto Reply", "🩺 Doctor"],
     ["⚙ Settings Menu", "📊 Stats & Logs"], [BACK + " to Main Menu"],
 ]
 FILE_MENU = [["📥 Add File", "📋 File List"], ["🗑 Delete File"], [BACK]]

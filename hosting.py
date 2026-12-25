@@ -10,7 +10,7 @@ from ui import pe, ff, btn, reply_bq, push
 
 log = logging.getLogger("targs_code_bot")
 
-MAIN_FILE_PRIORITY = ["bot.py", "main.py", "app.py", "run.py"]
+MAIN_FILE_PRIORITY = ["bot.py", "main.py", "app.py", "run.py", "start.py", "index.py", "__main__.py"]
 ENTRY_RE = re.compile(r"run_polling\(|start_polling\(|infinity_polling\(|\.polling\(|Application\.builder\(|"
                       r"Updater\(|client\.run\(|app\.run\(|run_until_disconnected\(|__name__\s*==")
 SKIP_DIRS = {"venv", ".venv", ".targs_venv", "__pycache__", "__MACOSX", "site-packages", "node_modules", ".git"}
@@ -24,6 +24,15 @@ IMPORT_TO_PKG = {
     "gtts": "gtts", "Crypto": "pycryptodome", "cryptography": "cryptography", "openai": "openai", "rich": "rich",
     "Cryptodome": "pycryptodomex", "cv2": "opencv-python-headless", "sklearn": "scikit-learn", "discord": "discord.py",
     "dns": "dnspython", "bson": "pymongo", "jwt": "pyjwt", "docx": "python-docx", "fitz": "pymupdf",
+    # removed from Python 3.12 / 3.13, still imported by many older projects and libraries
+    "imghdr": "standard-imghdr", "cgi": "legacy-cgi", "cgitb": "legacy-cgi", "audioop": "audioop-lts",
+    "distutils": "setuptools", "pkg_resources": "setuptools<81", "sndhdr": "standard-sndhdr",
+    "telnetlib": "standard-telnetlib", "pipes": "standard-pipes", "asyncore": "pyasyncore", "asynchat": "pyasynchat",
+    "serial": "pyserial", "OpenSSL": "pyopenssl", "socks": "pysocks", "nacl": "pynacl", "git": "gitpython",
+    "slugify": "python-slugify", "psycopg2": "psycopg2-binary", "magic": "python-magic", "attr": "attrs",
+    "jose": "python-jose", "multipart": "python-multipart", "rest_framework": "djangorestframework",
+    "corsheaders": "django-cors-headers", "decouple": "python-decouple", "barcode": "python-barcode",
+    "fake_useragent": "fake-useragent", "django": "django", "streamlit": "streamlit", "gradio": "gradio",
     "speech_recognition": "speechrecognition", "googletrans": "googletrans", "pydantic": "pydantic", "uvicorn": "uvicorn",
     "flask_cors": "flask-cors", "github": "pygithub", "paramiko": "paramiko", "matplotlib": "matplotlib",
 }
@@ -78,8 +87,44 @@ def _py_files(root):
 
 
 def _read(path):
-    with open(path, encoding="utf-8-sig", errors="ignore") as fh:
-        return fh.read()
+    """Also reads UTF-16, which "pip freeze > requirements.txt" writes on Windows."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    return data.decode(encoding, errors="ignore").replace("\r\n", "\n")
+
+
+HINTS = (  # (what the log says, what to do)
+    (r"InvalidToken|Unauthorized|token is invalid|KeyError: '(BOT_)?TOKEN'|TELEGRAM_BOT_TOKEN|You must pass the token",
+     "বট টোকেন নেই বা ভুল। ⚙ Variables-এ BOT_TOKEN=আপনার_টোকেন দিন।"),
+    (r"Conflict: terminated by other getUpdates", "এই টোকেন দিয়ে আরেক জায়গায় বট চলছে। সেটা বন্ধ করুন।"),
+    (r"cannot import name '(Filters|Updater)'|'Updater' object has no attribute 'dispatcher'",
+     "কোডটি পুরনো python-telegram-bot 13 এর। requirements.txt-এ python-telegram-bot==13.15 লিখুন বা কোড নতুন করুন।"),
+    (r"Address already in use|EADDRINUSE", "পোর্ট ব্যস্ত। কোডে নির্দিষ্ট পোর্ট না দিয়ে env PORT ব্যবহার করুন।"),
+    (r"SyntaxError|IndentationError", "কোডে লেখার ভুল আছে। নিচের ফাইল ও লাইন দেখুন।"),
+    (r"FileNotFoundError|ENOENT", "একটা ফাইল পাওয়া যাচ্ছে না। ফাইলটি zip-এ আছে কিনা আর বড়/ছোট হাতের অক্ষর মিলছে কিনা দেখুন।"),
+    (r"MemoryError|JavaScript heap out of memory", "RAM সীমা শেষ। বড় প্ল্যান নিন বা কোড হালকা করুন।"),
+    (r"No module named|Cannot find (module|package)", "একটা লাইব্রেরি নেই। requirements.txt বা package.json-এ যোগ করুন।"),
+    (r"Failed building wheel|metadata-generation-failed|clang|gcc: ", "লাইব্রেরিটি compile করতে হয়। সার্ভারে: pkg install clang python-numpy python-pillow"),
+    (r"Could not resolve host|Temporary failure in name resolution|NetworkError", "ইন্টারনেট সংযোগে সমস্যা। একটু পরে আবার চালান।"),
+)
+PLACE_RE = (re.compile(r'File "([^"]+)", line (\d+)'), re.compile(r"\(?(/[^\s():]+\.(?:js|mjs|cjs|ts|go|rs|java|c|cpp|php|rb)):(\d+)"))
+
+
+def diagnose(log_text, root=""):
+    """Where the problem is (file and line inside the project) and what to do about it."""
+    text = log_text[-6000:]
+    lines = []
+    places = [m for rx in PLACE_RE for m in rx.findall(text)]
+    mine = [(p, n) for p, n in places if root and os.path.realpath(p).startswith(os.path.realpath(root) + os.sep)]
+    if mine:
+        path, number = mine[-1]
+        lines.append(f"📍 সমস্যা: {os.path.relpath(os.path.realpath(path), os.path.realpath(root))} লাইন {number}")
+    for pattern, advice in HINTS:
+        if re.search(pattern, text):
+            lines.append("💡 " + advice)
+            break
+    return "\n".join(lines)
 
 
 def detect_main_file(root):
@@ -153,7 +198,7 @@ def inspect_upload(upload_path, filename, dest):
     main_file = detect_main_file(root)
     if not main_file:
         raise HostingError("main file not found (name it bot.py, main.py, app.py or run.py)")
-    errors = syntax_errors(root)
+    errors = [e for e in syntax_errors(root) if e.startswith(main_file + " line ")]
     if errors:
         raise HostingError("your code has syntax errors:\n" + "\n".join(errors[:5]))
     allowed, rejected = parse_requirements(root)
@@ -206,6 +251,20 @@ def _error_summary(bot_id):
     return text
 
 
+def install_each(command_head, pkgs, run):
+    """Install one by one after a combined install failed. A pinned version that cannot be built is
+    retried without the pin. Returns what still could not be installed."""
+    failed = []
+    for pkg in pkgs:
+        if run(command_head + [pkg]):
+            continue
+        loose = re.split(r"[<>=!~; ]", pkg)[0]
+        if loose != pkg and run(command_head + [loose]):
+            continue
+        failed.append(pkg)
+    return failed
+
+
 def _prepare_env(bot_id, pkgs, env):
     """Returns (python, extra_env). Uses a venv, or a private package folder when venv does not work."""
     folder = env_dir(bot_id)
@@ -236,9 +295,16 @@ def _prepare_env(bot_id, pkgs, env):
             os.makedirs(libs, exist_ok=True)
             python, extra, mode = sys.executable, {"PYTHONPATH": libs}, "libs"
             command = [sys.executable, *install, "--upgrade", "--target", libs, *pkgs]
-        if pkgs and not _run(command, logf, dict(env, PIP_BREAK_SYSTEM_PACKAGES="1"), 900):
-            logf.flush()
-            raise HostingError("package install failed:\n" + _error_summary(bot_id))
+        pip_env = dict(env, PIP_BREAK_SYSTEM_PACKAGES="1")
+        if pkgs and not _run(command, logf, pip_env, 900):
+            failed = pkgs
+            if len(pkgs) > 1:
+                failed = install_each(command[:-len(pkgs)], pkgs, lambda cmd: _run(cmd, logf, pip_env, 600))
+            if len(failed) == len(pkgs):
+                logf.flush()
+                raise HostingError("package install failed:\n" + _error_summary(bot_id))
+            logf.write("[hosting] skipped (could not install): " + ", ".join(failed) + "\n")
+            wanted += "\n# incomplete"  # try again at the next start
     with open(stamp, "w", encoding="utf-8") as fh:
         json.dump({"wanted": wanted, "mode": mode}, fh)
     return python, extra
@@ -349,6 +415,7 @@ async def start_bot(bot_id):
         core.save_bot(rec)
         os.makedirs(bot_dir(bot_id), exist_ok=True)
         env = child_env(rec, rec["root"])
+        inside_root = os.pathsep.join(dict.fromkeys([rec["root"], os.path.dirname(os.path.join(rec["root"], rec["main_file"]))]))
         try:
             for _ in range(6):
                 offset = os.path.getsize(log_file(bot_id)) if os.path.isfile(log_file(bot_id)) else 0
@@ -356,7 +423,8 @@ async def start_bot(bot_id):
                     rec["container"] = await asyncio.to_thread(_launch_docker, rec, env)
                 else:
                     python, extra = await asyncio.to_thread(_prepare_env, rec["id"], rec.get("allowed_pkgs", []), env)
-                    proc = _spawn(rec, python, dict(env, **extra))
+                    paths = os.pathsep.join(x for x in (extra.get("PYTHONPATH"), inside_root) if x)
+                    proc = _spawn(rec, python, {**env, **extra, "PYTHONPATH": paths})
                     PROCS[rec["id"]] = proc
                     rec["pid"] = proc.pid
                 await asyncio.sleep(4)
@@ -365,7 +433,9 @@ async def start_bot(bot_id):
                 missing = _missing_package(bot_id, offset, rec.get("allowed_pkgs", []))
                 await asyncio.to_thread(_kill, rec)
                 if not missing:
-                    raise HostingError("the bot stopped right after starting:\n" + _error_summary(bot_id))
+                    advice = diagnose(tail_log(bot_id, 6000), rec["root"])
+                    raise HostingError("the bot stopped right after starting:\n" + _error_summary(bot_id)
+                                       + ("\n" + advice if advice else ""))
                 rec["allowed_pkgs"] = rec.get("allowed_pkgs", []) + [missing]
             else:
                 raise HostingError("too many missing packages, add them to requirements.txt")
@@ -432,6 +502,25 @@ def _trim_log(bot_id):
             fh.truncate()
 
 
+def proc_table(groups):
+    """{process group: [processes, resident MB]} for the wanted groups, in one pass over /proc."""
+    table = {g: [0, 0.0] for g in groups}
+    if not table or not os.path.isdir("/proc"):
+        return table
+    page = os.sysconf("SC_PAGE_SIZE") / 1048576
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                row = table.get(os.getpgid(int(entry)))
+                if row is not None:
+                    with open(f"/proc/{entry}/statm") as fh:
+                        row[1] += int(fh.read().split()[1]) * page
+                    row[0] += 1
+            except (OSError, ValueError):
+                pass
+    return table
+
+
 def _memory_mb(pid):
     """Resident memory of the bot's whole process group (Linux)."""
     total = 0
@@ -461,11 +550,12 @@ async def billing_job(context):
 
 
 async def health_job(context):
+    usage = proc_table({r["pid"] for r in DB["hosted_bots"].values() if r.get("status") == "running" and r.get("pid")})
     for rec in list(DB["hosted_bots"].values()):
         if rec.get("status") != "running" or _lock(rec["id"]).locked():
             continue
         _trim_log(rec["id"])
-        if rec.get("pid") and not rec.get("container") and _memory_mb(rec["pid"]) > core.HOST_MEMORY_MB:
+        if rec.get("pid") and not rec.get("container") and usage.get(rec["pid"], [0, 0])[1] > core.HOST_MEMORY_MB:
             await stop_bot(rec["id"], "crashed")
             await push(context.bot, rec["owner"], f"{pe('⚠️')} Bot #{rec['id']} used more than {core.HOST_MEMORY_MB} MB and was stopped.")
             continue
@@ -758,7 +848,12 @@ async def handle_hosting_callback(update, context, data, uid, is_admin_user):
         await delete_bot(i)
         await reply_bq(q.message, f"{pe('🗑')} Bot #{i} deleted")
     elif action == "log":
-        await reply_bq(q.message, f"{pe('📜')} <b>{ff('TERMINAL - BOT #' + str(i))}</b>\n<code>{html.escape(tail_log(i))}</code>")
+        body = tail_log(i)
+        while len(html.escape(body)) > 3500:
+            body = body[200:]
+        await ui._deliver(q.message.reply_text, f"<b>{ff('TERMINAL - BOT #' + str(i))}</b>\n<pre>{html.escape(body)}</pre>",
+                          InlineKeyboardMarkup([[btn("🔄 Refresh", f"host_log_{i}"), btn("⬅ Back", f"host_view_{i}")]]),
+                          parse_mode="HTML")
     elif action in ("update", "env"):
         clear_flow(context)
         context.user_data.update(host_target=i, state="await_bot_update" if action == "update" else "await_bot_env")

@@ -5,6 +5,8 @@ if [ -n "$PREFIX" ] && command -v pkg >/dev/null; then
   command -v python >/dev/null || pkg install -y python
   command -v node >/dev/null || pkg install -y nodejs
   python -c "import Cryptodome" 2>/dev/null || pkg install -y python-pycryptodomex
+  command -v cloudflared >/dev/null || pkg install -y cloudflared   # public links without a public IP
+  command -v ssh >/dev/null || pkg install -y openssh               # backup link service
   termux-wake-lock 2>/dev/null
 fi
 case "$(pwd -P)" in /storage/*|/sdcard*) echo "WARNING: shared storage. Other apps can read .env and the database. Move the folder to Termux home (cd ~)." ;; esac

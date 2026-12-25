@@ -1,5 +1,5 @@
 """TARGS CODE v10 - configuration + database (merged config.py + database.py)."""
-import os, sys, json, time, glob, asyncio, shutil, sqlite3, secrets, logging, threading, subprocess
+import os, sys, json, time, glob, asyncio, shutil, sqlite3, secrets, logging, hashlib, threading, subprocess
 
 log = logging.getLogger("targs_code_bot")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -32,9 +32,9 @@ def _flag(name, default="1"):
 
 
 BRAND = DEVELOPER = "TARGS CODE"
-VERSION = "TARGS CODE v12.0"
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9046386698:AAHo2PvXncJLXVS31Nk9o-_SWte5PLEw478").strip()
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "8324325656").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
+VERSION = "TARGS CODE v16.0"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "targscodex").strip().lstrip("@")
 
 DATA_DIR = os.path.abspath(os.getenv("DATA_DIR", BASE_DIR))
@@ -128,7 +128,7 @@ DEFAULT = {
     "purchases": {}, "refer_bonus": 50, "daily_bonus": 10, "last_daily": {}, "coupons": {}, "used_coupons": {},
     "tickets": [], "logs": [], "vip": {}, "ratings": {}, "next_ticket_id": 1, "hosted_bots": {},
     "hosting_seconds": {}, "next_bot_id": 1, "trial_used": [], "star_payments": [], "profiles": {},
-    "groups": {}, "user_groups": {}, "abuse_reports": [], "premium": {},
+    "groups": {}, "user_groups": {}, "abuse_reports": [], "premium": {}, "assistant": {}, "guard": {},
 }
 
 
@@ -143,20 +143,65 @@ def _conn(path=None):
     return c
 
 
-def load():
-    """A damaged database must stop the bot. Starting empty would overwrite the real data."""
+# a second copy in the home folder survives a deleted or broken project folder
+MIRROR_DIR = os.getenv("BACKUP_MIRROR_DIR") or os.path.expanduser(
+    os.path.join("~/.targs_backup", hashlib.sha1(DATA_FILE.encode()).hexdigest()[:10]))
+RECOVERED = ""
+
+
+def backup_files():
+    """Every backup we have, newest first."""
+    found = [p for folder in (BACKUPS_DIR, MIRROR_DIR) for p in glob.glob(os.path.join(folder, "targs_code_*.db"))]
+    return sorted(found, key=os.path.basename, reverse=True)
+
+
+def _read_live():
     c = _conn()
     try:
         row = c.execute("SELECT v FROM kv WHERE k='db'").fetchone()
     finally:
         c.close()
-    data = json.loads(row[0]) if row else {}
+    return json.loads(row[0]) if row else None
+
+
+def _recover():
+    """Keep the damaged files aside and put the newest good backup in their place."""
+    global RECOVERED
+    for path in backup_files():
+        try:
+            _read_backup(path)
+        except Exception:
+            continue
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(DATA_FILE + suffix):
+                os.replace(DATA_FILE + suffix, f"{DATA_FILE}{suffix}.damaged_{stamp}")
+        shutil.copy(path, DATA_FILE)
+        RECOVERED = path
+        log.error("database restored from backup %s (to start empty, delete the backup folders)", path)
+        return True
+    return False
+
+
+def load():
+    """A damaged database is restored from a backup, never replaced by an empty one."""
+    existed = os.path.isfile(DATA_FILE)
+    try:
+        data = _read_live()
+    except sqlite3.OperationalError:
+        raise  # locked or unreadable right now, not damaged
+    except (sqlite3.DatabaseError, ValueError):
+        if not _recover():
+            raise
+        data = _read_live()
+    if data is None and not existed and _recover():
+        data = _read_live()
+    data = data or {}
     for k, v in _fresh_default().items():
         data.setdefault(k, v)
     return data
 
 
-DB = load()
 
 
 _timer = None
@@ -210,6 +255,13 @@ def rotating_backup():
         dest = snapshot(os.path.join(BACKUPS_DIR, time.strftime("targs_code_%Y%m%d_%H%M%S.db")))
         for old in sorted(glob.glob(os.path.join(BACKUPS_DIR, "targs_code_*.db")))[:-BACKUPS_KEEP]:
             os.remove(old)
+        try:
+            os.makedirs(MIRROR_DIR, mode=0o700, exist_ok=True)
+            shutil.copy(dest, MIRROR_DIR)
+            for old in sorted(glob.glob(os.path.join(MIRROR_DIR, "targs_code_*.db")))[:-10]:
+                os.remove(old)
+        except OSError as e:
+            log.warning("second backup copy failed: %s", e)
         return dest
     except Exception as e:
         log.error("backup failed: %s", e)
@@ -252,6 +304,9 @@ def atomic_restore(tmp_path):
     DB.update(data)
     flush()
     return True, "restored"
+
+
+DB = load()  # after the backup readers above, which recovery needs
 
 
 def coins_of(uid):

@@ -10,9 +10,9 @@ from core import (BRAND,DEVELOPER,VERSION,ADMIN_IDS,VIP_PRICE,VIP_DAYS,BROADCAST
                   DB,save,coins_of,add_coins,admin_log,new_file_code,is_vip,vip_expiry,grant_vip,
                   rate_file,rating_of,add_ticket,close_ticket,atomic_restore,
                   hosting_seconds_of,add_hosting_seconds,user_bots,log_star_payment,find_by_username)
-import ui,hosting,features,premium
+import ui,hosting,features,premium,assistant,guardian
 from ui import pe,ff,btn,reply_bq,push,main_inline,admin_inline,confirm_kb,rating_row
-from features import is_admin,gate,check_joined,force_join_screen,deliver_file,shop_screen,do_generate,file_link,refer_link,safe_copy,send_stars_invoice,validate_channel
+from features import is_admin,gate,check_joined,force_join_screen,deliver_file,shop_screen,do_generate,file_link,refer_link,safe_copy,send_stars_invoice,validate_channel,categories,category_of,short_key,QUERIES
 log=logging.getLogger("targs_code_bot")
 START=time.time()
 
@@ -46,10 +46,11 @@ def check_spam(context,uid,limit=10,window=10,cooldown=25):
         muted[uid]=now+cooldown; return "warn"
     return False
 
-def rate_limited(context,uid,limit=8,window=10):
+def rate_limited(context,uid,limit=25,window=10):
     # kept for the callback-query path (Telegram already debounces those via
     # q.answer, so a plain boolean check is enough there)
-    now=time.time(); hits=context.bot_data.setdefault("rate",{}).setdefault(uid,[])
+    if uid in ADMIN_IDS: return False
+    now=time.time(); hits=context.bot_data.setdefault("button_rate",{}).setdefault(uid,[])
     hits[:]=[t for t in hits if now-t<window]; hits.append(now)
     return len(hits)>limit
 
@@ -119,11 +120,11 @@ async def closeticket_cmd(update,context):
                 try: await push(context.bot,t["user"],f"{pe()} <b>{ff('TICKET REPLY')}</b>\n├── Ticket #{parts[1]}\n└── {html.escape(reply)}")
                 except Exception: pass
     else:
-        await reply_bq(update.message,f"{pe()} Usage: /closeticket <id> [reply text]")
+        await reply_bq(update.message,f"{pe()} Usage: /closeticket ID reply-text")
 
 def reset_flow(context):
     context.user_data["state"]=None
-    for k in ("pending_file","pending_price","send_target","pending_ban","pending_broadcast","pm_bot","pm_choices"):
+    for k in ("pending_file","pending_price","send_target","pending_ban","pending_broadcast","pm_bot","pm_choices","as_item"):
         context.user_data.pop(k,None)
     hosting.clear_flow(context)
 
@@ -175,7 +176,7 @@ async def simple_cmd(update,context):
     elif cmd=="/ping":
         up=int(time.time()-START); await reply_bq(update.message,f"{pe()} <b>{ff('TARGS CODE PING')}</b>\n├── Status: Online\n└── Uptime: {up//3600}h {(up%3600)//60}m {up%60}s")
 async def bulk_menu(message):
-    kb=InlineKeyboardMarkup([[btn("5x","gen_5","primary"),btn("10x","gen_10","primary")],[btn("20x","gen_20","success"),btn("50x","gen_50","success")],[btn("Back","menu_main","danger")]])
+    kb=InlineKeyboardMarkup([[btn("📦 5x","gen_5","primary"),btn("📦 10x","gen_10","primary")],[btn("📦 20x","gen_20","success"),btn("📦 50x","gen_50","success")],[btn("⬅ Back","menu_main","danger")]])
     await reply_bq(message,f"{pe()} <b>{ff('TARGS CODE BULK')}</b>\n└── Select quantity",reply_markup=kb)
 async def show_admin(message):
     await reply_bq(message,f"{pe()} <b>{ff('TARGS CODE ADMIN PANEL')}</b>\n├── Users: {len(DB['users'])} | Files: {len(DB['files'])}\n├── Channels: {len(DB['channels'])} | Banned: {len(DB['banned'])}\n├── Maintenance: {'ON' if DB['maintenance'] else 'OFF'} | Force Join: {'ON' if DB['force_join'] else 'OFF'}\n└── Select an option",reply_markup=admin_inline())
@@ -206,6 +207,8 @@ async def _route_callback(update,context):
             await apply_pending_referral(update,context)
             await process_pending(update,context)
         return
+    if data.startswith("as_"):
+        await assistant.on_callback(update,context,data); return
     if data.startswith("admin_") or data=="admin_panel":
         if not is_admin(uid): await q.answer("Admin only",show_alert=True); return
         await admin_callback(update,context,data); return
@@ -243,7 +246,7 @@ async def _route_callback(update,context):
     elif data=="vip_info":
         rows=[[btn(f"Extend - {VIP_PRICE} Coins" if is_vip(uid) else f"Buy VIP - {VIP_PRICE} Coins","buy_vip","success")]]
         if STARS_ENABLED: rows.append([btn(f"⭐ Buy VIP - {STAR_VIP_PRICE} Stars (instant)","starbuy_vip","success")])
-        rows.append([btn("Back","menu_main","danger")])
+        rows.append([btn("⬅ Back","menu_main","danger")])
         if is_vip(uid):
             exp=vip_expiry(uid); left=max(0,int((exp-time.time())//86400))
             await reply_bq(q.message,f"{pe()} <b>{ff('VIP MEMBERSHIP')}</b>\n├── Status: Active\n└── Days left: {left}",reply_markup=InlineKeyboardMarkup(rows))
@@ -260,7 +263,7 @@ async def _route_callback(update,context):
     elif data=="buy_coins_stars":
         if not STARS_ENABLED: await q.answer("Stars payments are disabled",show_alert=True); return
         rows=[[btn(f"⭐ {label} - {stars} Stars",f"starbuy_coins_{label}","success")] for label,(coins,stars) in STAR_COIN_PACKS.items()]
-        rows.append([btn("Back","my_coins","danger")])
+        rows.append([btn("⬅ Back","my_coins","danger")])
         await reply_bq(q.message,f"{pe()} <b>{ff('BUY COINS WITH STARS')}</b>\n└── Instant, no admin wait",reply_markup=InlineKeyboardMarkup(rows))
     elif data.startswith("starbuy_coins_"):
         label=data[len("starbuy_coins_"):]
@@ -283,16 +286,17 @@ async def _route_callback(update,context):
         await reply_bq(q.message,f"{pe()} <b>{ff('PURCHASE SUCCESS')}</b>\n├── Paid: {price} Coins\n└── Balance: {coins_of(uid)} Coins")
         await deliver_file(update,context,code)
 
-    elif data.startswith("shop_paid_"): await shop_screen(q.message,True,int(data.split("_")[-1]))
-    elif data.startswith("shop_free_"): await shop_screen(q.message,False,int(data.split("_")[-1]))
+    elif data.startswith(("shop_paid_","shop_free_")):
+        parts=data.split("_"); keep=parts[3] if len(parts)>3 else ""
+        await shop_screen(q.message,parts[1]=="paid",int(parts[2]),category=category_of(keep[1:]) if keep.startswith("c") else None,
+                          query=QUERIES.get(keep[1:]) if keep.startswith("q") else None)
     elif data=="categories":
-        cats=sorted({f.get("category","Others") for f in DB["files"].values()}) or ["Others"]
-        await reply_bq(q.message,f"{pe()} <b>{ff('TARGS CODE CATEGORIES')}</b>\n└── Select category",reply_markup=InlineKeyboardMarkup([[btn(c,f"cat_{c}","primary")] for c in cats]+[[btn("Back","menu_main","danger")]]))
-    elif data.startswith("cat_"):
-        cat=data[4:]
-        await reply_bq(q.message,f"{pe()} <b>{ff(cat.upper())}</b>\n└── Select type",reply_markup=InlineKeyboardMarkup([[btn("Paid Files",f"catpaid_{cat}","danger"),btn("Free Files",f"catfree_{cat}","success")],[btn("Back","categories","danger")]]))
-    elif data.startswith("catpaid_"): await shop_screen(q.message,True,0,category=data[8:])
-    elif data.startswith("catfree_"): await shop_screen(q.message,False,0,category=data[8:])
+        await reply_bq(q.message,f"{pe()} <b>{ff('TARGS CODE CATEGORIES')}</b>\n└── Select category",reply_markup=InlineKeyboardMarkup([[btn(c[:40],f"cat_{short_key(c)}","primary")] for c in categories()[:90]]+[[btn("⬅ Back","menu_main","danger")]]))
+    elif data.startswith(("cat_","catpaid_","catfree_")):
+        kind,_,key=data.partition("_"); cat=category_of(key)
+        if cat is None: await q.answer("This category no longer exists",show_alert=True); return
+        if kind!="cat": await shop_screen(q.message,kind=="catpaid",0,category=cat); return
+        await reply_bq(q.message,f"{pe()} <b>{ff(html.escape(cat[:60]))}</b>\n└── Select type",reply_markup=InlineKeyboardMarkup([[btn("💎 Paid Files",f"catpaid_{key}","danger"),btn("🎁 Free Files",f"catfree_{key}","success")],[btn("⬅ Back","categories","danger")]]))
     elif data=="search_files":
         context.user_data["state"]="await_search"; await reply_bq(q.message,f"{pe()} <b>{ff('SEARCH FILES')}</b>\n└── Send file name keyword")
     elif data=="coupon":
@@ -370,7 +374,7 @@ async def admin_callback(update,context,data):
     elif data=="admin_backup": await send_backup(q.message,context)
     elif data=="admin_tickets": await show_tickets(q.message,admin_inline())
     elif data=="admin_logs": await show_admin_logs(q.message,admin_inline())
-    elif data=="admin_health": await show_health(q.message,admin_inline())
+    elif data=="admin_health": await show_health(q.message,admin_inline(),context)
     elif data in ("admin_group_stats","admin_abuse_reports"):
         await (show_group_stats if data=="admin_group_stats" else show_abuse_reports)(q.message,admin_inline())
     elif data=="admin_broadcast_go": await run_broadcast(q.message,context,q.from_user.id)
@@ -384,7 +388,7 @@ async def show_group_stats(m,markup=None):
     await reply_bq(m,f"{pe('🛡')} <b>{ff('GROUP GUARD STATS')}</b>\n├── Protected groups: {len(DB['groups'])}\n├── User-group links: {nu}\n└── Abuse reports: {len(DB['abuse_reports'])}",reply_markup=markup)
 
 async def show_abuse_reports(m,markup=None):
-    lines=[f"{pe('🚨')} <b>{ff('ABUSE REPORTS')}</b>"]+([f"├── uid={r.get('uid')} chat={r.get('chat_id')} · {r.get('reason')}" for r in DB["abuse_reports"][-15:]] or ["└── None yet"])
+    lines=[f"{pe('🚨')} <b>{ff('ABUSE REPORTS')}</b>"]+([f"├── uid={r.get('uid')} chat={r.get('chat_id')} · {html.escape(str(r.get('reason')))}" for r in DB["abuse_reports"][-15:]] or ["└── None yet"])
     await reply_bq(m,"\n".join(lines),reply_markup=markup)
 
 async def run_broadcast(m,context,admin_id):
@@ -431,16 +435,23 @@ async def send_backup(m,context):
 async def show_tickets(m,markup=None):
     tickets=DB["tickets"][-10:]
     lines=[f"{pe()} <b>{ff('SUPPORT TICKETS')}</b>"]+([f"├── #{t['id']} [{t['status'].upper()}] <code>{t['user']}</code>: {html.escape(t['text'][:80])}" for t in tickets] or ["└── No ticket"])
-    lines.append("└── Reply: use Send Post to User, then close with /closeticket <id> in text")
+    lines.append("└── Reply: use Send Post to User, then close with /closeticket ID reply-text")
     await reply_bq(m,"\n".join(lines),reply_markup=markup)
 
 async def show_admin_logs(m,markup=None):
     lines=[f"{pe()} <b>{ff('ADMIN LOGS')}</b>"]+([f"├── <code>{l['admin']}</code> {html.escape(l['action'])} ({time.strftime('%Y-%m-%d %H:%M',time.localtime(l.get('ts',0)))})" for l in DB["logs"][-15:]] or ["└── No log"])
     await reply_bq(m,"\n".join(lines),reply_markup=markup)
 
-async def show_health(m,markup=None):
-    up=int(time.time()-START)
-    await reply_bq(m,f"{pe()} <b>{ff('HEALTH CHECK')}</b>\n├── Status: Online\n├── Uptime: {up//3600}h {(up%3600)//60}m\n├── Users: {len(DB['users'])} | Files: {len(DB['files'])}\n└── Database: SQLite OK",reply_markup=markup)
+async def assistant_cmd(update,context):
+    if not is_admin(update.effective_user.id): await reply_bq(update.message,f"{pe()} <b>{ff('ADMIN ONLY')}</b>"); return
+    reset_flow(context); await assistant.home(update.message)
+
+async def doctor_cmd(update,context):
+    if not is_admin(update.effective_user.id): await reply_bq(update.message,f"{pe()} <b>{ff('ADMIN ONLY')}</b>"); return
+    await reply_bq(update.message,guardian.doctor(bool(context.job_queue)))
+
+async def show_health(m,markup=None,context=None):
+    await reply_bq(m,guardian.doctor(context is None or bool(context.job_queue)),reply_markup=markup)
 
 async def export_users(m,context):
     await context.bot.send_document(m.chat_id,document="\n".join(map(str,DB["users"])).encode(),filename="targs_code_users.txt")
@@ -572,7 +583,7 @@ async def handle_menu_text(update,context,text,uid,admin):
         await bulk_menu(m); return True
     if text=="🛒 Shop":
         if not await gate(update,context): return True
-        await reply_bq(m,f"{pe()} <b>{ff('SHOP')}</b>\n└── Choose",reply_markup=InlineKeyboardMarkup([[btn("Paid Files","shop_paid","danger"),btn("Free Files","shop_free","primary")],[btn("Categories","categories","primary"),btn("Search","search_files","primary")]])); return True
+        await reply_bq(m,f"{pe()} <b>{ff('SHOP')}</b>\n└── Choose",reply_markup=InlineKeyboardMarkup([[btn("💎 Paid Files","shop_paid","danger"),btn("🎁 Free Files","shop_free","primary")],[btn("📂 Categories","categories","primary"),btn("🔍 Search","search_files","primary")]])); return True
     if text=="💰 My Coins":
         if not await gate(update,context): return True
         await show_wallet(m,uid); return True
@@ -630,7 +641,9 @@ async def handle_menu_text(update,context,text,uid,admin):
     if text=="📤 Export Users": await export_users(m,context); return True
     if text=="🧾 Export Report (CSV)": await export_report(m,context); return True
     if text=="🎫 Support Tickets": await show_tickets(m,ui.kb(ui.STATS_MENU)); return True
-    if text=="❤ Health Check": await show_health(m,ui.kb(ui.STATS_MENU)); return True
+    if text=="❤ Health Check": await show_health(m,ui.kb(ui.STATS_MENU),context); return True
+    if text=="🩺 Doctor": await show_health(m,None,context); return True
+    if text==assistant.LABEL: await assistant.home(m); return True
     if text=="🛡 Group Guard Stats": await show_group_stats(m,ui.kb(ui.STATS_MENU)); return True
     if text=="🚨 Abuse Reports": await show_abuse_reports(m,ui.kb(ui.STATS_MENU)); return True
     if text=="⏳ Pending Bot Approvals": await hosting.pending_approvals(m); return True
@@ -763,6 +776,10 @@ async def admin_text_state(update,context,state,text):
         name=profile_name(target)
         await reply_bq(m,f"{pe()} <b>{ff('SEND TO USER')}</b>\n├── Target: <code>{target}</code>{' ('+html.escape(name)+')' if name else ''}\n└── Now send any post, photo, video or file")
         return
+    if state.startswith("await_as_"):
+        await assistant.on_text(update,context,state,text); return
+    if state in ("await_file_upload","await_restore"):
+        await reply_bq(m,f"{pe('📤')} Send it as a file, or /cancel"); return
     context.user_data["state"]=None
     try:
         if state=="await_file_price":
