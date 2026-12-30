@@ -4,3 +4,8 @@ hosted_bots/
 db_backups/
 __pycache__/
 premium/
+firebase-key.json
+google-services.json
+.ruff_cache/
+ssh_link_key*
+ssh_known_hosts
