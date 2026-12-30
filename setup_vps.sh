@@ -14,7 +14,11 @@ id targs >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nol
 
 # code is copied, existing data (.env, database, projects) is kept
 mkdir -p "$APP"
-[ "$SRC" = "$APP" ] || for f in "$SRC"/*.py "$SRC"/*.json "$SRC"/*.txt "$SRC"/*.sh "$SRC"/.env.example; do cp "$f" "$APP/"; done
+if [ "$SRC" != "$APP" ]; then
+  cp -r "$SRC/targs" "$SRC/assets" "$APP/"
+  cp "$SRC/main.py" "$SRC"/*.txt "$SRC"/*.sh "$SRC/.env.example" "$APP/"
+  for f in "$SRC/firebase-key.json" "$SRC/google-services.json"; do [ -f "$f" ] && cp "$f" "$APP/"; done
+fi
 [ "$SRC" = "$APP" ] || [ -f "$APP/.env" ] || { [ -f "$SRC/.env" ] && cp "$SRC/.env" "$APP/.env"; } || cp "$SRC/.env.example" "$APP/.env"
 for pair in WEB_PORT=80 HTTPS_PORT=443 WEB_HTTPS=1; do
   grep -q "^${pair%%=*}=" "$APP/.env" || echo "$pair" >> "$APP/.env"
@@ -48,7 +52,7 @@ Wants=network-online.target
 User=targs
 WorkingDirectory=$APP
 Environment=PATH=$APP/venv/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=$APP/venv/bin/python bot.py
+ExecStart=$APP/venv/bin/python main.py
 Restart=always
 RestartSec=5
 
