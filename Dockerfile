@@ -7,4 +7,4 @@ COPY . .
 EXPOSE 8080
 # Mount a persistent volume on /data so users, coins and hosted bots survive redeploys
 ENV DATA_DIR=/data
-CMD ["python","bot.py"]
+CMD ["python","main.py"]
